@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Beamfall Duel AR</title>
+<meta name="claude:search" content="Beamfall Duel AR is an original two-phone augmented reality shooter where players lock aim on each other with a room code and fire light beams to drain the opponent's health.">
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#000;color:#e8f6ff;font-family:system-ui,sans-serif;touch-action:none;user-select:none}
+#cam{position:fixed;inset:0;width:100%;height:100%;object-fit:cover}
+#ui{position:fixed;inset:0;pointer-events:none}
+#hud{position:absolute;top:0;left:0;right:0;display:flex;justify-content:space-between;padding:12px;font-weight:700;text-shadow:0 0 6px #000}
+#hpbar{position:absolute;top:44px;left:12px;right:12px;height:12px;background:#0007;border:1px solid #0ff}
+#hpfill{height:100%;width:100%;background:#0f8;transition:width .2s}
+#cross{position:absolute;left:50%;top:50%;width:52px;height:52px;margin:-26px;border:2px solid #fff;border-radius:50%;box-sizing:border-box}
+#cross.on{border-color:#f0f;box-shadow:0 0 16px #f0f}
+#msg{position:absolute;bottom:100px;width:100%;text-align:center;font-size:18px;font-weight:700;text-shadow:0 0 6px #000}
+#flash{position:absolute;inset:0;opacity:0;transition:opacity .25s}
+#bigbtn{position:absolute;bottom:24px;left:50%;transform:translateX(-50%);pointer-events:auto;display:none;background:#0ff;color:#001;border:0;border-radius:12px;padding:14px 22px;font-size:18px;font-weight:700}
+#panel{position:fixed;inset:0;background:rgba(0,0,0,.82);display:flex;align-items:center;justify-content:center;z-index:5}
+#panel div{text-align:center;border:1px solid #0ff;border-radius:14px;padding:20px;max-width:88%;box-shadow:0 0 22px #0ff5}
+#panel button,#panel input{font-size:18px;padding:12px;border-radius:10px;border:0;margin:6px}
+#panel button{background:#0ff;color:#001;font-weight:700}
+#panel input{width:140px;text-align:center}
+</style>
+</head>
+<body>
+<video id="cam" autoplay playsinline muted></video>
+<div id="flash"></div>
+<div id="ui">
+  <div id="hud"><span id="st">بانتظار الاتصال</span><span id="code"></span></div>
+  <div id="hpbar"><div id="hpfill"></div></div>
+  <div id="cross"></div>
+  <div id="msg"></div>
+</div>
+<button id="bigbtn"></button>
+<div id="panel"><div>
+  <h2>Beamfall Duel AR</h2>
+  <p id="ptxt">كل لاعب يقف قدام خصمه، يقفل الاتجاه عليه، وبعدين يصوّب بالهاتف وينقر الشاشة.</p>
+  <button id="host">أنشئ غرفة</button><br>
+  <input id="inp" placeholder="كود الغرفة" maxlength="4" inputmode="numeric">
+  <button id="join">انضم</button>
+</div></div>
+
+<script>
+const $=id=>document.getElementById(id);
+const DMG=20, TOL=10, COOLDOWN=500;
+
+let peer=null, conn=null;
+let hp=100, battle=false, over=false, lastShot=0;
+let me={lock:null}, foeReady=false;
+const orient={yaw:0,pitch:0,ok:false};
+
+/* ---------- Camera (passthrough background) ---------- */
+navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'}},audio:false})
+  .then(s=>{$('cam').srcObject=s})
+  .catch(()=>msg('ما قدرت أفتح الكاميرا، اسمح لها من إعدادات المتصفح'));
+
+/* ---------- Orientation (aiming) ---------- */
+function onOrient(e){
+  if(e.alpha==null)return;
+  orient.yaw=(360-e.alpha)%360;   // heading
+  orient.pitch=e.beta-90;         // up/down tilt when phone is held upright
+  orient.ok=true;
+}
+function enableOrient(){
+  // Must run inside a user tap on iOS: call synchronously from click handlers
+  if(typeof DeviceOrientationEvent!=='undefined'&&typeof DeviceOrientationEvent.requestPermission==='function'){
+    DeviceOrientationEvent.requestPermission().then(r=>{
+      if(r==='granted'){
+        window.addEventListener('deviceorientation',onOrient,true);
+      }
+    }).catch(()=>{});
+  }else{
+    window.addEventListener('deviceorientationabsolute',onOrient,true);
+    window.addEventListener('deviceorientation',onOrient,true);
+  }
+}
+
+const angDiff=(a,b)=>{let d=Math.abs(a-b)%360;return d>180?360-d:d};
+const aimedAt=t=>t&&orient.ok&&angDiff(orient.yaw,t.yaw)<TOL&&Math.abs(orient.pitch-t.pitch)<TOL;
+
+/* ---------- Feedback ---------- */
+let msgT=null;
+function msg(t,ms=1800){
+  $('msg').textContent=t;clearTimeout(msgT);
+  msgT=setTimeout(()=>{$('msg').textContent=''},ms);
+}
+function flash(color){
+  const f=$('flash');f.style.background=color;f.style.opacity='0.35';
+  setTimeout(()=>{f.style.opacity='0'},120);
+}
+let audioCtx=null;
+function sfx(f,d=0.1,type='square'){
+  try{
+    audioCtx=audioCtx||new (window.AudioContext||window.webkitAudioContext)();
+    const o=audioCtx.createOscillator(),g=audioCtx.createGain();
+    o.type=type;o.frequency.value=f;
+    g.gain.setValueAtTime(0.12,audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001,audioCtx.currentTime+d);
+    o.connect(g);g.connect(audioCtx.destination);o.start();o.stop(audioCtx.currentTime+d);
+  }catch(e){}
+}
+function setHP(){$('hpfill').style.width=Math.max(0,hp)+'%'}
+
+/* ---------- Networking (PeerJS, room code) ---------- */
+function setupConn(c){
+  conn=c;
+  c.on('open',()=>{
+    $('st').textContent='متصلين';
+    showBtn('قفل الاتجاه على الخصم',()=>lockOn());
+  });
+  c.on('data',onData);
+  c.on('close',()=>{if(!over)msg('انقطع الاتصال بالخصم')});
+  c.on('error',()=>msg('خطأ في الاتصال'));
+}
+
+function startPeer(host,code){
+  const opts={debug:0};
+  peer=host?new Peer('bfar-'+code,opts):new Peer(opts);
+  peer.on('error',e=>{
+    if(e.type==='unavailable-id'&&host){location.reload();return;}
+    msg('تعذّر الاتصال: '+e.type,3000);
+  });
+  peer.on('open',()=>{
+    if(host){
+      $('code').textContent='الكود: '+code;
+      $('st').textContent='بانتظار الخصم';
+      peer.on('connection',c=>setupConn(c));
+    }else{
+      setupConn(peer.connect('bfar-'+code,{reliable:true}));
+    }
+  });
+}
+
+$('host').onclick=()=>{
+  enableOrient();
+  const code=String(1000+Math.floor(Math.random()*9000));
+  $('panel').style.display='none';
+  startPeer(true,code);
+};
+$('join').onclick=()=>{
+  const code=$('inp').value.trim();
+  if(code.length!==4){msg('اكتب كود الغرفة (4 أرقام)',2500);return}
+  enableOrient();
+  $('panel').style.display='none';
+  startPeer(false,code);
+};
+
+function send(o){if(conn&&conn.open)conn.send(o)}
+
+function onData(d){
+  if(d.t==='ready'){
+    foeReady=true;
+    if(me.lock)startBattle();
+  }else if(d.t==='hit'){
+    applyHit();
+  }else if(d.t==='end'){
+    endGame(true);
+  }
+}
+
+/* ---------- Lock & battle ---------- */
+function showBtn(text,fn){
+  const b=$('bigbtn');b.textContent=text;b.disabled=false;b.style.display='block';b.onclick=fn;
+}
+
+function lockOn(){
+  if(!orient.ok){msg('ما وصلت لحساسات الاتجاه. تأكد إنك على موبايل وافتح الصفحة من HTTPS',3000);return}
+  me.lock={yaw:orient.yaw,pitch:orient.pitch};
+  send({t:'ready'});
+  showBtn('بانتظار الخصم...',()=>{});
+  $('bigbtn').disabled=true;
+  if(foeReady)startBattle();
+}
+
+function startBattle(){
+  if(battle||over)return;
+  battle=true;
+  $('bigbtn').style.display='none';
+  $('st').textContent='المعركة';
+  msg('صوّب على الخصم وانقر الشاشة للإطلاق',2500);
+  sfx(520,0.2,'sine');
+}
+
+window.addEventListener('pointerdown',e=>{
+  if(!battle||over)return;
+  if(e.target.closest&&e.target.closest('#bigbtn'))return;
+  const now=Date.now();
+  if(now-lastShot<COOLDOWN)return;
+  lastShot=now;
+  if(aimedAt(me.lock)){
+    send({t:'hit'});
+    flash('#f0f');sfx(760,0.08,'sawtooth');
+    msg('إصابة!',900);
+  }else{
+    sfx(220,0.1,'triangle');
+    msg('ما أصبت',700);
+  }
+});
+
+function applyHit(){
+  if(over)return;
+  hp=Math.max(0,hp-DMG);
+  setHP();
+  flash('#f00');sfx(120,0.25,'sawtooth');
+  msg('أصبت!',900);
+  if(hp<=0){
+    send({t:'end'});
+    endGame(false);
+  }
+}
+
+function endGame(won){
+  if(over)return;
+  over=true;battle=false;
+  $('st').textContent=won?'فزت':'خسرت';
+  msg(won?'فزت! 🎉':'خسرت',60000);
+  showBtn('العب مرة ثانية',()=>location.reload());
+}
+
+/* ---------- Crosshair highlight ---------- */
+setInterval(()=>{
+  $('cross').classList.toggle('on',battle&&aimedAt(me.lock));
+},100);
+</script>
+</body>
+</html>
